@@ -2,56 +2,107 @@ name: Pipeline CI/CD
 
 on:
   push:
-    branches: [main]
-
-concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
 
 jobs:
   test:
     runs-on: ubuntu-latest
+
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
+      - name: Récupérer le code
+        uses: actions/checkout@v7
 
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
+      - name: Préparer Node.js
+        uses: actions/setup-node@v7
         with:
-          node-version: "20"
-          cache: "npm"
+          node-version: 24
 
-      - name: Install dependencies
-        run: npm ci
+      - name: Installer les dépendances
+        run: npm install
 
-      - name: Run unit tests
+      - name: Lancer les tests
         run: npm test
 
-      - name: Build dist bundle
+      - name: Construire l'application
         run: npm run build
+
+      - name: Conserver l'artefact
+        uses: actions/upload-artifact@v7
+        with:
+          name: task-manager-web
+          path: dist/
 
   publier:
     needs: test
-    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
+      - name: Récupérer le code
+        uses: actions/checkout@v7
 
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
-
-      - name: Log in to Docker Hub
-        uses: docker/login-action@v3
+      - name: Préparer Node.js
+        uses: actions/setup-node@v7
         with:
-          username: ${{ secrets.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_TOKEN }}
+          node-version: 24
 
-      - name: Build and push Docker image
-        uses: docker/build-push-action@v6
+      - name: Récupérer l'artefact du build
+        uses: actions/download-artifact@v8
         with:
-          context: .
-          push: true
-          tags: |
-            ${{ secrets.DOCKERHUB_USERNAME }}/task-manager-prep:latest
-            ${{ secrets.DOCKERHUB_USERNAME }}/task-manager-prep:${{ github.sha }}
+          name: task-manager-web
+          path: dist/
+
+      - name: Lire la version
+        run: |
+          VERSION=$(node -p "require('./package.json').version")
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+
+      - name: Préparer le nom de l'image
+        env:
+          DOCKERHUB_USERNAME: ${{ vars.DOCKERHUB_USERNAME }}
+        run: |
+          USERNAME=$(printf '%s' "$DOCKERHUB_USERNAME" | tr -d '\r\n' | xargs)
+
+          if [ -z "$USERNAME" ]; then
+            echo "ERROR: DOCKERHUB_USERNAME is empty"
+            exit 1
+          fi
+
+          IMAGE="${USERNAME}/task-manager"
+
+          echo "IMAGE=$IMAGE" >> "$GITHUB_ENV"
+          echo "Docker image: $IMAGE"
+
+      - name: Construire l'image Docker
+        run: |
+          echo "Building ${IMAGE}:${VERSION}"
+          docker build -t "${IMAGE}:${VERSION}" .
+
+      - name: Vérifier le token Docker Hub
+        env:
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          if [ -z "$DOCKERHUB_TOKEN" ]; then
+            echo "ERROR: DOCKERHUB_TOKEN is missing"
+            exit 1
+          fi
+
+          echo "Docker Hub token is available"
+
+      - name: Se connecter à Docker Hub
+        env:
+          DOCKERHUB_USERNAME: ${{ vars.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          echo "$DOCKERHUB_TOKEN" | docker login \
+            -u "$DOCKERHUB_USERNAME" \
+            --password-stdin
+
+      - name: Vérifier le tag Docker
+        run: |
+          echo "Checking image: ${IMAGE}:${VERSION}"
+          docker image inspect "${IMAGE}:${VERSION}" > /dev/null
+
+      - name: Publier l'image sur Docker Hub
+        run: |
+          echo "Pushing ${IMAGE}:${VERSION}"
+          docker push "${IMAGE}:${VERSION}"
